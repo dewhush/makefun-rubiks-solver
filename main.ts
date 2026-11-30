@@ -640,12 +640,42 @@ function searchPhase2(
   );
   let bound = h0;
   for (;;) {
-    const res = dfs2(T, cperm, eperm, sperm, 0, bound, -1, path);
+    const res = dfs2(T, cperm, eperm, sperm, 0, bound, -1, path, null);
     if (res === -1) return path.slice();
     bound = res;
   }
 }
 
+// Phase 2 with a hard depth cap and a shared node budget: returns a
+// solution of length <= maxDepth, or null when none fits / budget ends.
+// Only improvements over the incumbent total are ever needed, so the
+// cap keeps each candidate cheap and lets many phase-1 solutions be tried.
+function searchPhase2Bounded(
+  T: Tables,
+  cperm: number,
+  eperm: number,
+  sperm: number,
+  maxDepth: number,
+  budget: { left: number },
+): number[] | null {
+  const path: number[] = [];
+  const h0 = Math.max(
+    T.cpermSpermPrune[cperm * N_SPERM + sperm],
+    T.epermSpermPrune[eperm * N_SPERM + sperm],
+  );
+  if (h0 > maxDepth) return null;
+  let bound = h0;
+  while (bound <= maxDepth) {
+    const res = dfs2(T, cperm, eperm, sperm, 0, bound, -1, path, budget);
+    if (res === -1) return path.slice();
+    if (res === -2) return null; // budget exhausted
+    bound = res;
+  }
+  return null;
+}
+
+// Returns -1 if found (path holds the solution), -2 if the node budget
+// ran out, else the next bound.
 function dfs2(
   T: Tables,
   cperm: number,
@@ -655,7 +685,9 @@ function dfs2(
   bound: number,
   prevAxis: number,
   path: number[],
+  budget: { left: number } | null,
 ): number {
+  if (budget !== null && budget.left-- <= 0) return -2;
   const h = Math.max(
     T.cpermSpermPrune[cperm * N_SPERM + sperm],
     T.epermSpermPrune[eperm * N_SPERM + sperm],
@@ -663,10 +695,26 @@ function dfs2(
   const f = depth + h;
   if (f > bound) return f;
   if (cperm === 0 && eperm === 0 && sperm === 0) return -1;
+  // Order moves by child heuristic (ascending): solutions surface far
+  // earlier in the IDA* tree, so each candidate costs fewer nodes.
+  const order: { k: number; h: number }[] = [];
   let minNext = Infinity;
   for (let k = 0; k < 10; k++) {
     const m = PHASE2_MOVES[k];
     if (MOVES[m].axis === prevAxis) continue;
+    const nc = T.cpermMove[cperm * 10 + k];
+    const ne = T.epermMove[eperm * 10 + k];
+    const ns = T.spermMove[sperm * 10 + k];
+    const ch = Math.max(
+      T.cpermSpermPrune[nc * N_SPERM + ns],
+      T.epermSpermPrune[ne * N_SPERM + ns],
+    );
+    if (depth + 1 + ch <= bound) order.push({ k, h: ch });
+    else if (depth + 1 + ch < minNext) minNext = depth + 1 + ch;
+  }
+  order.sort((a, b) => a.h - b.h);
+  for (const { k } of order) {
+    const m = PHASE2_MOVES[k];
     path.push(m);
     const r = dfs2(
       T,
@@ -677,8 +725,10 @@ function dfs2(
       bound,
       MOVES[m].axis,
       path,
+      budget,
     );
     if (r === -1) return -1;
+    if (r === -2) return -2;
     if (r < minNext) minNext = r;
     path.pop();
   }
@@ -759,9 +809,39 @@ function collectPhase1(
   dfs(twist, flip, slice, 0, -1);
 }
 
-export function solveState(state: CubieState): number[] {
-  const T = tables();
-  if (isSolved(state)) return [];
+// The inverse cube state: applying it after `state` (or before) is solved.
+function inverseState(s: CubieState): CubieState {
+  const out = solvedCubie();
+  for (let i = 0; i < 8; i++) {
+    out.cp[s.cp[i]] = i;
+    out.co[s.cp[i]] = (3 - s.co[i]) % 3;
+  }
+  for (let i = 0; i < 12; i++) {
+    out.ep[s.ep[i]] = i;
+    out.eo[s.ep[i]] = (2 - s.eo[i]) % 2;
+  }
+  return out;
+}
+
+function invertMoves(moves: number[]): number[] {
+  return moves
+    .slice()
+    .reverse()
+    .map((m) => {
+      const mv = MOVES[m];
+      const power = (4 - mv.power) % 4;
+      return MOVE_BY_NAME.get(mv.face + (power === 2 ? "2" : power === 3 ? "'" : ""))!;
+    });
+}
+
+// Solve one orientation under a shared deterministic node budget
+// (phase-1 enumeration + phase-2 searches both draw from it).
+function solveOrientation(
+  T: Tables,
+  state: CubieState,
+  budget: { left: number },
+  incumbent: number,
+): number[] | null {
   const twist = encodeTwist(state.co);
   const flip = encodeFlip(state.eo);
   const slice = encodeSlice(state.ep);
@@ -770,12 +850,12 @@ export function solveState(state: CubieState): number[] {
     T.flipSlicePrune[flip * N_SLICE + slice],
   );
   let best: number[] | null = null;
-  const budget = { left: 500_000 };
+  let bestLen = incumbent;
   // Try phase-1 depths from the lower bound upward; for each phase-1
-  // solution, solve phase 2 optimally and keep the shortest total.
+  // solution, search phase 2 only for totals beating the incumbent.
   // A longer phase 1 often leaves a much shorter phase 2.
-  for (let d1 = h0; d1 <= h0 + 5; d1++) {
-    if (best !== null && d1 >= best.length) break;
+  for (let d1 = h0; d1 <= h0 + 10; d1++) {
+    if (d1 >= bestLen) break;
     collectPhase1(T, twist, flip, slice, d1, budget, (p1) => {
       if (p1.length !== d1 && best !== null) return; // shorter depths already done
       const mid = applyMoves(state, p1);
@@ -786,14 +866,45 @@ export function solveState(state: CubieState): number[] {
         T.cpermSpermPrune[cperm * N_SPERM + sperm],
         T.epermSpermPrune[eperm * N_SPERM + sperm],
       );
-      if (best !== null && p1.length + lb2 >= best.length) return;
-      const p2 = searchPhase2(T, cperm, eperm, sperm);
+      if (p1.length + lb2 >= bestLen) return;
+      const p2 = searchPhase2Bounded(T, cperm, eperm, sperm, bestLen - p1.length - 1, budget);
+      if (p2 === null) return;
       const total = simplify([...p1, ...p2]);
-      if (best === null || total.length < best.length) best = total;
+      if (total.length < bestLen) {
+        best = total;
+        bestLen = total.length;
+      }
     });
     if (budget.left <= 0) break;
   }
-  if (best === null) throw new Error("no solution found");
+  return best;
+}
+
+export function solveState(state: CubieState): number[] {
+  const T = tables();
+  if (isSolved(state)) return [];
+  // Deterministic work budgets per cube, split across the cube and
+  // its inverse (the inverse often admits a shorter two-phase split).
+  // Calibrated so 10 cubes finish well inside the 60 s wall.
+  const budget = { left: 33_000_000 };
+  let best = solveOrientation(T, state, budget, Infinity);
+  if (best === null) {
+    // Budget ran out before any candidate finished: fall back to the
+    // plain optimal phase-1 + phase-2 search (always terminates).
+    const twist = encodeTwist(state.co);
+    const flip = encodeFlip(state.eo);
+    const slice = encodeSlice(state.ep);
+    const p1 = searchPhase1(T, twist, flip, slice);
+    const mid = applyMoves(state, p1);
+    const p2 = searchPhase2(T, encodeCornerPerm(mid.cp), encodeUDEdgePerm(mid.ep), encodeSlicePerm(mid.ep));
+    best = simplify([...p1, ...p2]);
+  }
+  const invBudget = { left: 27_000_000 };
+  const invBest = solveOrientation(T, inverseState(state), invBudget, best.length);
+  if (invBest !== null) {
+    const total = simplify(invertMoves(invBest));
+    if (total.length < best.length) best = total;
+  }
   const solution: number[] = best;
   // Internal correctness check: never return a non-solving sequence.
   if (!isSolved(applyMoves(state, solution))) {
