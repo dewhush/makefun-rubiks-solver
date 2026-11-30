@@ -1,13 +1,15 @@
 // Rubik's Cube solver — Kociemba two-phase algorithm.
 // One TypeScript program, Node standard library only, no network.
 //
-// I/O contract (ASSUMED — see README):
-//   Input : scrambles in Singmaster notation, one per line, from a file
-//           given as argv[2] or from stdin. A JSON array of strings is
-//           also accepted. Blank lines are ignored.
-//   Output: one solution per line (Singmaster notation, space separated),
-//           in the same order as the input scrambles.
-//           An already-solved scramble yields an empty line.
+// I/O contract (make.fun rubiks-cube-solver-01):
+//   Input : /input/<id>/cube.txt per instance — a 54-letter facelet
+//           string in Kociemba order (faces U, R, F, D, L, B).
+//           MAKEFUN_INPUT_DIR stands in for /input outside the grader.
+//   Output: /output/<id>/solution.txt — space-separated moves in the
+//           half-turn metric (MAKEFUN_OUTPUT_DIR stands in for /output).
+// Local test mode (no input dir): scrambles in Singmaster notation,
+// one per line, from argv[2] or stdin (a JSON array also works), one
+// solution per line on stdout.
 //
 // Run: node main.ts [scrambles.txt]   (Node >= 22.6 type stripping;
 //      on older Node use: node --experimental-strip-types main.ts)
@@ -24,7 +26,8 @@
 //     permutation coordinates with BFS pruning tables.
 //   Typical solution length is ~20-26 moves (half-turn metric).
 
-import { readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
 // ---------------------------------------------------------------------------
 // 3D geometry
@@ -715,21 +718,83 @@ export function parseScramble(text: string): number[] {
   return moves;
 }
 
+// Enumerate phase-1 solutions of length <= maxDepth, calling `visit`
+// on each. Deterministic work budget: stops after `budget` node visits.
+function collectPhase1(
+  T: Tables,
+  twist: number,
+  flip: number,
+  slice: number,
+  maxDepth: number,
+  budget: { left: number },
+  visit: (p1: number[]) => void,
+): void {
+  const path: number[] = [];
+  const dfs = (tw: number, fl: number, sl: number, depth: number, prevAxis: number): void => {
+    if (budget.left-- <= 0) return;
+    const h = Math.max(
+      T.twistSlicePrune[tw * N_SLICE + sl],
+      T.flipSlicePrune[fl * N_SLICE + sl],
+    );
+    if (depth + h > maxDepth) return;
+    if (tw === 0 && fl === 0 && sl === 0) {
+      visit(path.slice());
+      return;
+    }
+    if (depth === maxDepth) return;
+    for (let m = 0; m < 18; m++) {
+      if (MOVES[m].axis === prevAxis) continue;
+      path.push(m);
+      dfs(
+        T.twistMove[tw * 18 + m],
+        T.flipMove[fl * 18 + m],
+        T.sliceMove[sl * 18 + m],
+        depth + 1,
+        MOVES[m].axis,
+      );
+      path.pop();
+      if (budget.left <= 0) return;
+    }
+  };
+  dfs(twist, flip, slice, 0, -1);
+}
+
 export function solveState(state: CubieState): number[] {
   const T = tables();
   if (isSolved(state)) return [];
   const twist = encodeTwist(state.co);
   const flip = encodeFlip(state.eo);
   const slice = encodeSlice(state.ep);
-  const p1 = searchPhase1(T, twist, flip, slice);
-  const mid = applyMoves(state, p1);
-  const p2 = searchPhase2(
-    T,
-    encodeCornerPerm(mid.cp),
-    encodeUDEdgePerm(mid.ep),
-    encodeSlicePerm(mid.ep),
+  const h0 = Math.max(
+    T.twistSlicePrune[twist * N_SLICE + slice],
+    T.flipSlicePrune[flip * N_SLICE + slice],
   );
-  const solution = simplify([...p1, ...p2]);
+  let best: number[] | null = null;
+  const budget = { left: 500_000 };
+  // Try phase-1 depths from the lower bound upward; for each phase-1
+  // solution, solve phase 2 optimally and keep the shortest total.
+  // A longer phase 1 often leaves a much shorter phase 2.
+  for (let d1 = h0; d1 <= h0 + 5; d1++) {
+    if (best !== null && d1 >= best.length) break;
+    collectPhase1(T, twist, flip, slice, d1, budget, (p1) => {
+      if (p1.length !== d1 && best !== null) return; // shorter depths already done
+      const mid = applyMoves(state, p1);
+      const cperm = encodeCornerPerm(mid.cp);
+      const eperm = encodeUDEdgePerm(mid.ep);
+      const sperm = encodeSlicePerm(mid.ep);
+      const lb2 = Math.max(
+        T.cpermSpermPrune[cperm * N_SPERM + sperm],
+        T.epermSpermPrune[eperm * N_SPERM + sperm],
+      );
+      if (best !== null && p1.length + lb2 >= best.length) return;
+      const p2 = searchPhase2(T, cperm, eperm, sperm);
+      const total = simplify([...p1, ...p2]);
+      if (best === null || total.length < best.length) best = total;
+    });
+    if (budget.left <= 0) break;
+  }
+  if (best === null) throw new Error("no solution found");
+  const solution: number[] = best;
   // Internal correctness check: never return a non-solving sequence.
   if (!isSolved(applyMoves(state, solution))) {
     throw new Error("internal error: solution does not solve the cube");
@@ -743,6 +808,76 @@ export function solveScramble(scramble: string): string {
 }
 
 // ---------------------------------------------------------------------------
+// Facelet string -> geometric state (Kociemba order U, R, F, D, L, B;
+// each face read row by row from outside, U up for the side faces,
+// F at the bottom of U's picture and at the top of D's)
+// ---------------------------------------------------------------------------
+
+const FACELET_FACES = ["U", "R", "F", "D", "L", "B"] as const;
+// World direction of each face's outward normal (x=R, y=U, z=F).
+const FACE_DIR: Record<string, Vec> = {
+  U: [0, 1, 0], D: [0, -1, 0], R: [1, 0, 0], L: [-1, 0, 0], F: [0, 0, 1], B: [0, 0, -1],
+};
+const DIR_FACE = new Map<string, string>(
+  Object.entries(FACE_DIR).map(([f, d]) => [d.join(","), f]),
+);
+
+function faceletIndex(pos: Vec, dir: Vec): number {
+  const face = DIR_FACE.get(dir.join(","))!;
+  const fi = FACELET_FACES.indexOf(face as (typeof FACELET_FACES)[number]);
+  let r = 0, c = 0;
+  if (face === "U") { r = pos[2] + 1; c = pos[0] + 1; }
+  else if (face === "D") { r = 1 - pos[2]; c = pos[0] + 1; }
+  else if (face === "F") { r = 1 - pos[1]; c = pos[0] + 1; }
+  else if (face === "B") { r = 1 - pos[1]; c = 1 - pos[0]; }
+  else if (face === "R") { r = 1 - pos[1]; c = 1 - pos[2]; }
+  else { r = 1 - pos[1]; c = pos[2] + 1; } // L
+  return fi * 9 + r * 3 + c;
+}
+
+// Sticker colour of cubie `home` on its local axis `a` (solved cube).
+function homeColor(home: Vec, a: number): string {
+  const d: Vec = [0, 0, 0];
+  d[a] = Math.sign(home[a]);
+  return DIR_FACE.get(d.join(","))!;
+}
+
+function geoFromFacelets(facelets: string, positions: Vec[]): GeoCubie[] {
+  return positions.map((pos) => {
+    const dirs: Vec[] = [];
+    for (let a = 0; a < 3; a++) {
+      if (pos[a] !== 0) { const d: Vec = [0, 0, 0]; d[a] = Math.sign(pos[a]); dirs.push(d); }
+    }
+    const seen = dirs.map((d) => facelets[faceletIndex(pos, d)]);
+    const homeIdx = positions.findIndex((h) => {
+      const cols: string[] = [];
+      for (let a = 0; a < 3; a++) if (h[a] !== 0) cols.push(homeColor(h, a));
+      return cols.sort().join("") === [...seen].sort().join("");
+    });
+    if (homeIdx < 0) throw new Error("facelet string names no cubie at " + pos);
+    const home = positions[homeIdx];
+    const img: [Vec, Vec, Vec] = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+    for (let a = 0; a < 3; a++) {
+      if (home[a] === 0) continue;
+      const want = homeColor(home, a);
+      const w = dirs[seen.indexOf(want)];
+      img[a] = scaleVec(w, Math.sign(home[a]));
+    }
+    return { cubie: homeIdx, pos: [...pos] as Vec, img };
+  });
+}
+
+export function solveFacelets(facelets: string): string {
+  const s = facelets.trim();
+  if (s.length !== 54) throw new Error("cube.txt must hold 54 facelets, got " + s.length);
+  const geo: GeoState = {
+    corners: geoFromFacelets(s, CORNER_POS),
+    edges: geoFromFacelets(s, EDGE_POS),
+  };
+  return solveState(geoToCubie(geo)).map((m) => MOVES[m].name).join(" ");
+}
+
+// ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
 
@@ -752,7 +887,24 @@ function readInput(): string {
   return readFileSync(0, "utf8"); // stdin
 }
 
+function runGrader(): boolean {
+  const inDir = process.env.MAKEFUN_INPUT_DIR ?? "/input";
+  if (!existsSync(inDir)) return false;
+  const ids = readdirSync(inDir).sort()
+    .filter((id) => existsSync(join(inDir, id, "cube.txt")));
+  if (ids.length === 0) return false;
+  const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
+  for (const id of ids) {
+    const facelets = readFileSync(join(inDir, id, "cube.txt"), "utf8");
+    const solution = solveFacelets(facelets);
+    mkdirSync(join(outDir, id), { recursive: true });
+    writeFileSync(join(outDir, id, "solution.txt"), solution + "\n");
+  }
+  return true;
+}
+
 function main(): void {
+  if (runGrader()) return;
   const raw = readInput();
   let scrambles: string[] = [];
   const trimmed = raw.trim();
