@@ -1,3 +1,9 @@
+[![make.fun](https://make.fun/badge/rubiks-cube-solver-01-run-20261129.svg)](https://make.fun/bounty/rubiks-cube-solver-01-run-20261129)
+[![rank](https://make.fun/badge/rubiks-cube-solver-01-run-20261129/dewhush/makefun-rubiks-solver/rank.svg)](https://make.fun/bounty/rubiks-cube-solver-01-run-20261129)
+[![reward](https://make.fun/badge/rubiks-cube-solver-01-run-20261129/dewhush/makefun-rubiks-solver/reward.svg)](https://make.fun/bounty/rubiks-cube-solver-01-run-20261129)
+
+Entry for the make.fun bounty: https://make.fun/bounty/rubiks-cube-solver-01-run-20261129
+
 # Rubik's Cube Solver (make.fun bounty entry)
 
 One TypeScript program (`main.ts`), Node standard library only, no network.
