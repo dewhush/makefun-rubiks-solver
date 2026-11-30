@@ -282,6 +282,30 @@ function applyMoves(s: CubieState, moves: number[]): CubieState {
   return cur;
 }
 
+// In-place variant for the solver's hot path: one copy of the state,
+// then permute with preallocated scratch (no per-move allocation).
+const _tmpCp = new Array<number>(8);
+const _tmpCo = new Array<number>(8);
+const _tmpEp = new Array<number>(12);
+const _tmpEo = new Array<number>(12);
+function applyMovesFast(s: CubieState, moves: number[]): CubieState {
+  const out: CubieState = { cp: s.cp.slice(), co: s.co.slice(), ep: s.ep.slice(), eo: s.eo.slice() };
+  for (const mi of moves) {
+    const m = CUBIE_MOVES[mi];
+    for (let p = 0; p < 8; p++) {
+      _tmpCp[p] = out.cp[m.cpPerm[p]];
+      _tmpCo[p] = (out.co[m.cpPerm[p]] + m.coDelta[p]) % 3;
+    }
+    for (let p = 0; p < 12; p++) {
+      _tmpEp[p] = out.ep[m.epPerm[p]];
+      _tmpEo[p] = out.eo[m.epPerm[p]] ^ m.eoDelta[p];
+    }
+    for (let p = 0; p < 8; p++) { out.cp[p] = _tmpCp[p]; out.co[p] = _tmpCo[p]; }
+    for (let p = 0; p < 12; p++) { out.ep[p] = _tmpEp[p]; out.eo[p] = _tmpEo[p]; }
+  }
+  return out;
+}
+
 function isSolved(s: CubieState): boolean {
   return (
     s.cp.every((v, i) => v === i) &&
@@ -565,6 +589,10 @@ function tables(): Tables {
   return TABLES;
 }
 
+// Per-depth scratch for dfs2 move ordering (depth <= 32).
+const DFS2_ORD_K: Int32Array[] = Array.from({ length: 32 }, () => new Int32Array(10));
+const DFS2_ORD_H: Int32Array[] = Array.from({ length: 32 }, () => new Int32Array(10));
+
 // ---------------------------------------------------------------------------
 // IDA* searches
 // ---------------------------------------------------------------------------
@@ -646,10 +674,11 @@ function searchPhase2(
   }
 }
 
-// Phase 2 with a hard depth cap and a shared node budget: returns a
-// solution of length <= maxDepth, or null when none fits / budget ends.
-// Only improvements over the incumbent total are ever needed, so the
-// cap keeps each candidate cheap and lets many phase-1 solutions be tried.
+// Phase 2 with a hard depth cap and a shared node budget: returns an
+// optimal solution of length <= maxDepth (IDA* bound progression), or
+// null when none fits / budget ends. Only improvements over the
+// incumbent total are ever needed, so the cap keeps each candidate
+// cheap and lets many phase-1 solutions be tried.
 function searchPhase2Bounded(
   T: Tables,
   cperm: number,
@@ -664,8 +693,11 @@ function searchPhase2Bounded(
     T.epermSpermPrune[eperm * N_SPERM + sperm],
   );
   if (h0 > maxDepth) return null;
+  // Phase 2 never needs more than ~20 moves; cap the (possibly
+  // infinite) first-candidate bound so the search stays bounded.
+  const cap = Math.min(maxDepth, 24);
   let bound = h0;
-  while (bound <= maxDepth) {
+  while (bound <= cap) {
     const res = dfs2(T, cperm, eperm, sperm, 0, bound, -1, path, budget);
     if (res === -1) return path.slice();
     if (res === -2) return null; // budget exhausted
@@ -696,8 +728,11 @@ function dfs2(
   if (f > bound) return f;
   if (cperm === 0 && eperm === 0 && sperm === 0) return -1;
   // Order moves by child heuristic (ascending): solutions surface far
-  // earlier in the IDA* tree, so each candidate costs fewer nodes.
-  const order: { k: number; h: number }[] = [];
+  // earlier in the search tree, so each candidate costs fewer nodes.
+  // Per-depth scratch arrays avoid allocation in the hot loop.
+  const ordK = DFS2_ORD_K[depth];
+  const ordH = DFS2_ORD_H[depth];
+  let ordN = 0;
   let minNext = Infinity;
   for (let k = 0; k < 10; k++) {
     const m = PHASE2_MOVES[k];
@@ -709,11 +744,27 @@ function dfs2(
       T.cpermSpermPrune[nc * N_SPERM + ns],
       T.epermSpermPrune[ne * N_SPERM + ns],
     );
-    if (depth + 1 + ch <= bound) order.push({ k, h: ch });
-    else if (depth + 1 + ch < minNext) minNext = depth + 1 + ch;
+    if (depth + 1 + ch <= bound) {
+      ordK[ordN] = k;
+      ordH[ordN] = ch;
+      ordN++;
+    } else if (depth + 1 + ch < minNext) minNext = depth + 1 + ch;
   }
-  order.sort((a, b) => a.h - b.h);
-  for (const { k } of order) {
+  // Insertion sort by child heuristic (at most 10 entries).
+  for (let i = 1; i < ordN; i++) {
+    const kk = ordK[i];
+    const hh = ordH[i];
+    let j = i - 1;
+    while (j >= 0 && ordH[j] > hh) {
+      ordK[j + 1] = ordK[j];
+      ordH[j + 1] = ordH[j];
+      j--;
+    }
+    ordK[j + 1] = kk;
+    ordH[j + 1] = hh;
+  }
+  for (let oi = 0; oi < ordN; oi++) {
+    const k = ordK[oi];
     const m = PHASE2_MOVES[k];
     path.push(m);
     const r = dfs2(
@@ -778,9 +829,12 @@ function collectPhase1(
   maxDepth: number,
   budget: { left: number },
   visit: (p1: number[]) => void,
+  halt?: { stop: boolean },
+  moveOrder?: number[],
 ): void {
   const path: number[] = [];
   const dfs = (tw: number, fl: number, sl: number, depth: number, prevAxis: number): void => {
+    if (halt?.stop) return;
     if (budget.left-- <= 0) return;
     const h = Math.max(
       T.twistSlicePrune[tw * N_SLICE + sl],
@@ -792,7 +846,8 @@ function collectPhase1(
       return;
     }
     if (depth === maxDepth) return;
-    for (let m = 0; m < 18; m++) {
+    for (let oi = 0; oi < 18; oi++) {
+      const m = moveOrder !== undefined ? moveOrder[oi] : oi;
       if (MOVES[m].axis === prevAxis) continue;
       path.push(m);
       dfs(
@@ -803,7 +858,7 @@ function collectPhase1(
         MOVES[m].axis,
       );
       path.pop();
-      if (budget.left <= 0) return;
+      if (budget.left <= 0 || halt?.stop) return;
     }
   };
   dfs(twist, flip, slice, 0, -1);
@@ -851,14 +906,29 @@ function solveOrientation(
   );
   let best: number[] | null = null;
   let bestLen = incumbent;
+  // Static move order from the root's child heuristics: enumeration
+  // reaches promising subtrees (and their phase-1 solutions) earlier
+  // within the node budget, at no per-node cost.
+  const moveOrder = Array.from({ length: 18 }, (_, m) => m).sort((a, b) => {
+    const ha = Math.max(
+      T.twistSlicePrune[T.twistMove[twist * 18 + a] * N_SLICE + T.sliceMove[slice * 18 + a]],
+      T.flipSlicePrune[T.flipMove[flip * 18 + a] * N_SLICE + T.sliceMove[slice * 18 + a]],
+    );
+    const hb = Math.max(
+      T.twistSlicePrune[T.twistMove[twist * 18 + b] * N_SLICE + T.sliceMove[slice * 18 + b]],
+      T.flipSlicePrune[T.flipMove[flip * 18 + b] * N_SLICE + T.sliceMove[slice * 18 + b]],
+    );
+    return ha - hb;
+  });
   // Try phase-1 depths from the lower bound upward; for each phase-1
   // solution, search phase 2 only for totals beating the incumbent.
   // A longer phase 1 often leaves a much shorter phase 2.
   for (let d1 = h0; d1 <= h0 + 10; d1++) {
     if (d1 >= bestLen) break;
+    const halt = { stop: false };
     collectPhase1(T, twist, flip, slice, d1, budget, (p1) => {
       if (p1.length !== d1 && best !== null) return; // shorter depths already done
-      const mid = applyMoves(state, p1);
+      const mid = applyMovesFast(state, p1);
       const cperm = encodeCornerPerm(mid.cp);
       const eperm = encodeUDEdgePerm(mid.ep);
       const sperm = encodeSlicePerm(mid.ep);
@@ -874,7 +944,7 @@ function solveOrientation(
         best = total;
         bestLen = total.length;
       }
-    });
+    }, halt, moveOrder);
     if (budget.left <= 0) break;
   }
   return best;
